@@ -71,6 +71,10 @@ pub(crate) enum SessionSource {
     Global,
     /// A live isolated runtime's own throwaway store, tagged with its profile.
     Isolated { profile: String },
+    /// An Antigravity CLI (`agy`) conversation under
+    /// `~/.gemini/antigravity-cli/brain/<id>/`. Browsable only: `claude --resume`
+    /// can't open one, so the resume lookups never reach this store.
+    Antigravity,
 }
 
 /// One indexed session: a [`Walked`] entry plus its previews.
@@ -232,6 +236,13 @@ struct TranscriptLine {
     #[allow(dead_code)]
     timestamp: Option<String>,
     message: Option<Message>,
+    /// Antigravity's step type (`USER_INPUT`, `PLANNER_RESPONSE`, ...). Claude's
+    /// lines carry `user`/`assistant`/... here, which no Antigravity arm matches.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    /// An Antigravity step's text. A value, not a string: Claude lines put other
+    /// shapes under `content` and must still parse.
+    content: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +274,9 @@ struct ContentBlock {
 /// The redacted preview of a line's user text, or `None` when the line is not a
 /// user turn or carries no text (e.g. a `tool_result`-only line).
 fn user_text(line: &TranscriptLine) -> Option<String> {
+    if line.kind.as_deref() == Some("USER_INPUT") {
+        return antigravity_request(line.content.as_ref()?.as_str()?).and_then(preview_of);
+    }
     let msg = line.message.as_ref()?;
     if msg.role.as_deref() != Some("user") {
         return None;
@@ -278,6 +292,20 @@ fn user_text(line: &TranscriptLine) -> Option<String> {
         Content::Other(_) => return None,
     };
     preview_of(&raw)
+}
+
+/// What the operator typed in an Antigravity `USER_INPUT` step. The CLI wraps
+/// it as `<USER_REQUEST>..</USER_REQUEST>` followed by metadata blocks (local
+/// time, settings changes) that are not the operator's words; unwrapped text is
+/// taken whole.
+fn antigravity_request(raw: &str) -> Option<&str> {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    let Some(start) = raw.find(OPEN) else {
+        return Some(raw);
+    };
+    let body = &raw[start + OPEN.len()..];
+    Some(body.find(CLOSE).map_or(body, |end| &body[..end]))
 }
 
 /// Redact then truncate to a bounded, char-boundary-safe preview. Redaction runs
@@ -709,8 +737,62 @@ pub(crate) fn walk() -> Vec<Walked> {
     for (profile, projects) in crate::runtime::live_isolated_stores() {
         walk_store(&projects, &SessionSource::Isolated { profile }, &mut by_id);
     }
+    if let Some(brain) = antigravity_brain() {
+        for (id, path) in antigravity_transcripts(&brain) {
+            if let Some(updated) = mtime_of(&path) {
+                let source = SessionSource::Antigravity;
+                insert_newest(
+                    &mut by_id,
+                    Walked {
+                        id,
+                        path,
+                        updated,
+                        source,
+                    },
+                );
+            }
+        }
+    }
 
     by_id.into_values().collect()
+}
+
+/// Antigravity CLI's conversation store, `~/.gemini/antigravity-cli/brain/`.
+fn antigravity_brain() -> Option<PathBuf> {
+    crate::profile::home_dir()
+        .ok()
+        .map(|home| home.join(".gemini/antigravity-cli/brain"))
+}
+
+/// Every Antigravity conversation's readable transcript: exactly
+/// `brain/<id>/.system_generated/logs/transcript.jsonl`, keyed by `<id>`. Not a
+/// `*.jsonl` walk: the same dir holds `transcript_full.jsonl` and numbered
+/// `chunks/` copies whose stems would collide across conversations. A symlinked
+/// or oddly named conversation dir is skipped.
+fn antigravity_transcripts(brain: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(brain) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            continue;
+        }
+        let path = entry.path().join(".system_generated/logs/transcript.jsonl");
+        if path.is_file() {
+            out.push((id, path));
+        }
+    }
+    out
 }
 
 /// One session by exact id across the stores the listing browses: the file the

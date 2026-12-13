@@ -40,6 +40,8 @@ const KIND_BAD_SHAPE: &str = "kind must be 1..=32 ascii lowercase letters or dig
 const WORKSPACE_BAD_SHAPE: &str = "workspace must be 1..=32 chars of letters, digits or colons";
 const PROFILE_NOT_FOUND: &str = "no stored claude or codex profile has that name";
 const WORKSPACE_NOT_FOUND: &str = "no herdr workspace has that id";
+const RESUME_NEEDS_AGY: &str = "resume is only accepted with kind \"agy\"";
+const RESUME_BAD_SHAPE: &str = "resume must be 1..=64 ascii letters, digits or dashes";
 
 /// The body `POST /api/v1/sessions` accepts.
 #[derive(Deserialize, ToSchema)]
@@ -56,6 +58,10 @@ pub(crate) struct SessionCreateBody {
     /// The herdr workspace the tab lands in, when named.
     #[serde(default)]
     workspace: Option<String>,
+    /// An Antigravity conversation id to reopen: `agy --conversation <id>`.
+    /// Only with `kind: "agy"`; Claude and Codex resume their own ways.
+    #[serde(default)]
+    resume: Option<String>,
 }
 
 /// The answer a created session carries.
@@ -136,6 +142,15 @@ struct CreatedTab {
     pane_id: String,
     tab_id: String,
     workspace_id: String,
+}
+
+/// An Antigravity conversation id's shape (a UUID in practice): 1..=64 ASCII
+/// letters, digits or dashes, never starting with a dash, so it can't read as a
+/// flag once it reaches `agy`'s argv.
+fn valid_conversation_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// A herdr kind's shape: 1..=32 ASCII lowercase letters or digits, judged
@@ -330,6 +345,14 @@ pub(crate) fn create(ctx: &ApiContext, req: &Request, caller: &Caller<'_>) -> Re
     {
         return Response::refused(400, "bad_request", WORKSPACE_BAD_SHAPE);
     }
+    if let Some(resume) = &body.resume {
+        if body.kind.as_deref() != Some("agy") {
+            return Response::refused(400, "bad_request", RESUME_NEEDS_AGY);
+        }
+        if !valid_conversation_id(resume) {
+            return Response::refused(400, "bad_request", RESUME_BAD_SHAPE);
+        }
+    }
     if let Some(profile) = &body.profile {
         if crate::actions::validate_name_chars(profile).is_err() {
             return Response::refused(400, "bad_request", PROFILE_BAD_CHARS);
@@ -383,7 +406,7 @@ pub(crate) fn create(ctx: &ApiContext, req: &Request, caller: &Caller<'_>) -> Re
         }
         Start::Kind(kind) => {
             let name = agent_name(&created.pane_id);
-            let args = [
+            let mut args = vec![
                 "agent",
                 "start",
                 &name,
@@ -394,6 +417,9 @@ pub(crate) fn create(ctx: &ApiContext, req: &Request, caller: &Caller<'_>) -> Re
                 "--timeout",
                 "60000",
             ];
+            if let Some(resume) = &body.resume {
+                args.extend(["--", "--conversation", resume.as_str()]);
+            }
             match drive_agent(ctx, &args, &device, AGENT_START_TIMEOUT, "agent start") {
                 Ok(()) => Some(agent_status(ctx, &created.pane_id)),
                 Err(response) => {

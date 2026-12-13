@@ -2589,3 +2589,91 @@ fn updated_iso_is_the_utc_machine_shape_and_clamps_pre_epoch() {
         "1970-01-01T00:00:00+00:00"
     );
 }
+
+/// An Antigravity step line, as `agy` writes `transcript.jsonl`.
+fn agy_line(kind: &str, content: &str) -> String {
+    serde_json::json!({ "step_index": 0, "source": "USER_EXPLICIT", "type": kind,
+                        "status": "DONE", "content": content })
+    .to_string()
+}
+
+/// Antigravity conversations join the listing under their own source, keyed by
+/// the conversation dir; `transcript_full.jsonl` and the `chunks/` copies, whose
+/// stems repeat across conversations, never become rows; and the preview is the
+/// operator's words without the CLI's `<USER_REQUEST>` wrapper and metadata.
+#[test]
+fn walk_lists_antigravity_conversations_by_dir_and_unwraps_the_request() {
+    let sb = HomeSandbox::new();
+    let brain = sb.home().join(".gemini/antigravity-cli/brain");
+    let logs = brain.join("958dc086-0ef9-466f-8d8f-8f7bfa8562e2/.system_generated/logs");
+    let t = logs.join("transcript.jsonl");
+    let asked = "<USER_REQUEST>\nfix the tests\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n\
+                 The current local time is: 2026-09-30T09:09:12-04:00.\n</ADDITIONAL_METADATA>";
+    write_jsonl(
+        &t,
+        &[
+            agy_line("USER_INPUT", asked),
+            agy_line("PLANNER_RESPONSE", "ok"),
+            agy_line("USER_INPUT", "plain words"),
+        ],
+    );
+    write_jsonl(
+        &logs.join("transcript_full.jsonl"),
+        &[agy_line("USER_INPUT", "dup")],
+    );
+    write_jsonl(
+        &logs.join("chunks/transcript/00000000.jsonl"),
+        &[agy_line("USER_INPUT", "dup")],
+    );
+    // A conversation dir with no transcript yet, and a name that isn't an id.
+    fs::create_dir_all(brain.join("a9cf8073-d9d8-4d67-a980-7fb0a5532bc3/.system_generated"))
+        .unwrap();
+    write_jsonl(
+        &brain.join("not an id/.system_generated/logs/transcript.jsonl"),
+        &[agy_line("USER_INPUT", "x")],
+    );
+
+    let walked = walk();
+    let ids: Vec<(&str, &SessionSource)> =
+        walked.iter().map(|w| (w.id.as_str(), &w.source)).collect();
+    assert_eq!(
+        ids,
+        vec![(
+            "958dc086-0ef9-466f-8d8f-8f7bfa8562e2",
+            &SessionSource::Antigravity
+        )]
+    );
+    let row = preview(walked.into_iter().next().unwrap());
+    assert_eq!(row.first_message.as_deref(), Some("fix the tests"));
+    assert_eq!(row.last_message.as_deref(), Some("plain words"));
+    assert_eq!(row.workspace, "");
+    assert!(locate("958dc086-0ef9-466f-8d8f-8f7bfa8562e2").is_some());
+}
+
+/// A resume can only open a Claude transcript, so neither `latest` nor a lookup
+/// by id ever resolves to an Antigravity conversation, even the newest one.
+#[test]
+fn resume_lookups_never_reach_antigravity_conversations() {
+    let sb = HomeSandbox::new();
+    let g = sb.home().join(".claude/projects/-w/s-claude.jsonl");
+    write_jsonl(&g, &[user_line("s-claude", "/w", "hi")]);
+    set_mtime(&g, SystemTime::UNIX_EPOCH + Duration::from_secs(1_000));
+    let a = sb
+        .home()
+        .join(".gemini/antigravity-cli/brain/agy-1/.system_generated/logs/transcript.jsonl");
+    write_jsonl(&a, &[agy_line("USER_INPUT", "newer")]);
+    set_mtime(&a, SystemTime::UNIX_EPOCH + Duration::from_secs(2_000));
+
+    assert_eq!(newest_session().map(|s| s.id), Some("s-claude".to_string()));
+    assert!(find_session("agy-1").is_none());
+    assert_eq!(walk().len(), 2);
+}
+
+/// A Claude line whose `content` is not a string still parses and previews.
+#[test]
+fn a_claude_line_with_non_string_top_level_content_still_previews() {
+    let line =
+        r#"{"type":"user","cwd":"/w","content":[1,2],"message":{"role":"user","content":"hello"}}"#;
+    let parsed: TranscriptLine = serde_json::from_str(line).unwrap();
+    assert_eq!(user_text(&parsed).as_deref(), Some("hello"));
+}

@@ -301,6 +301,27 @@ fn validation_refusals_each_name_their_field() {
         &body_with(&cwd, r#"{"profile":"../acme"}"#),
         "profile must be letters, digits and - _ . @ + only, and can't start with '.'",
     );
+    refuse(
+        &body_with(&cwd, r#"{"kind":"codex","resume":"abc"}"#),
+        "resume is only accepted with kind \"agy\"",
+    );
+    refuse(
+        &body_with(&cwd, r#"{"resume":"abc"}"#),
+        "resume is only accepted with kind \"agy\"",
+    );
+    let long_resume = "a".repeat(65);
+    for resume in [
+        "",
+        "--dangerously-skip-permissions",
+        "a b",
+        "../x",
+        long_resume.as_str(),
+    ] {
+        refuse(
+            &serde_json::json!({ "cwd": cwd, "kind": "agy", "resume": resume }).to_string(),
+            "resume must be 1..=64 ascii letters, digits or dashes",
+        );
+    }
 
     let resp = call(
         &ctx,
@@ -1072,4 +1093,49 @@ fn agent_name_fits_herdrs_rule_past_p9() {
     for id in ["w1:p1", "w1:pD", "w1N:p19", "wZ:pAB"] {
         assert!(ok(&agent_name(id)), "{id} -> {}", agent_name(id));
     }
+}
+
+/// `kind: "agy"` with `resume` reopens that Antigravity conversation: the id
+/// reaches `agy` after `--`, as `--conversation <id>`.
+#[test]
+fn an_agy_resume_passes_the_conversation_to_agy() {
+    let sb = HomeSandbox::new();
+    let cwd = cwd(&sb);
+    seed_control(true);
+    let (probe, calls) = seam(|args| match args {
+        ["tab", "create", ..] => ok(TAB_CREATED),
+        ["agent", "start", "clauth-w1-p2", "--kind", "agy", ..] => ok(""),
+        ["pane", "get", "w1:p2"] => ok(PANE_GET_IDLE),
+        _ => Answer::NeverRan,
+    });
+    let ctx = ctx_with_probe(probe);
+
+    let id = "958dc086-0ef9-466f-8d8f-8f7bfa8562e2";
+    let resp = call(
+        &ctx,
+        &req(
+            "POST",
+            path(),
+            Some(TOKEN),
+            &serde_json::json!({ "cwd": cwd, "kind": "agy", "resume": id }).to_string(),
+        ),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(
+        calls_of(&calls)[1].0,
+        vec![
+            "agent",
+            "start",
+            "clauth-w1-p2",
+            "--kind",
+            "agy",
+            "--pane",
+            "w1:p2",
+            "--timeout",
+            "60000",
+            "--",
+            "--conversation",
+            id
+        ]
+    );
 }

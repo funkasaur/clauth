@@ -63,8 +63,12 @@ pub(crate) struct SessionRow {
     /// tail held none.
     #[schema(required = true)]
     last_message: Option<String>,
-    /// `global`, or `isolated:<profile>` for a live isolated run's own store.
+    /// `global`, `isolated:<profile>` for a live isolated run's own store, or
+    /// `antigravity` for an Antigravity CLI conversation.
     store: String,
+    /// The CLI that wrote the transcript, as herdr names its pane agent:
+    /// `claude`, or `agy` for Antigravity. Only `claude` rows resume.
+    agent: String,
 }
 
 impl From<SessionInfo> for SessionRow {
@@ -76,9 +80,15 @@ impl From<SessionInfo> for SessionRow {
             updated: crate::sessions::updated_iso(info.updated),
             first_message: info.first_message,
             last_message: info.last_message,
+            agent: match info.source {
+                SessionSource::Antigravity => "agy",
+                SessionSource::Global | SessionSource::Isolated { .. } => "claude",
+            }
+            .to_string(),
             store: match info.source {
                 SessionSource::Global => "global".to_string(),
                 SessionSource::Isolated { profile } => format!("isolated:{profile}"),
+                SessionSource::Antigravity => "antigravity".to_string(),
             },
         }
     }
